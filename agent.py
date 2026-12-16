@@ -6,6 +6,7 @@ import contextvars
 import errno
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -14,12 +15,14 @@ import re
 import signal
 import socket
 import shutil
+import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -45,8 +48,14 @@ except ImportError:  # pragma: no cover - exercised on minimal agent installs
     RTCConfiguration = RTCIceServer = RTCPeerConnection = RTCSessionDescription = None
 
 
+COMMAND_PROVISION = "device.provision"
+COMMAND_RENAME = "device.rename"
+COMMAND_REVOKE = "device.revoke"
+DEFAULT_CONTROL_URL = "https://connect.aitogy.com"
+
+
 for _name, _value in {
-    "AITOGY_CONTROL_URL": "https://connect.aitogy.com",
+    "AITOGY_CONTROL_URL": DEFAULT_CONTROL_URL,
     "AITOGY_MQTT_HOST": "aitogy.asia",
     "AITOGY_MQTT_PORT": "1883",
     "AITOGY_MQTT_TLS": "false",
@@ -60,7 +69,11 @@ for _name, _value in {
 logging.basicConfig(level=os.getenv("AITOGY_LOG_LEVEL", "INFO"))
 logger = logging.getLogger("agent")
 
-AGENT_VERSION = "1.2.8"
+AGENT_VERSION = "V3.0.2"
+_CPUINFO_PATH = "/proc/cpuinfo"
+_DEVICE_ID_FILENAME = "device_id.txt"
+IS_WINDOWS = platform.system() == "Windows"
+IS_RASPBERRY_PI = platform.system() == "Linux" and os.path.exists(_CPUINFO_PATH)
 HEARTBEAT_INTERVAL_SECONDS = max(
     5, min(int(os.getenv("AITOGY_HEARTBEAT_INTERVAL_SECONDS", "30")), 300)
 )
@@ -96,19 +109,85 @@ def _verify_command(command: dict, key: str) -> bool:
     return hmac.compare_digest(signature, expected)
 
 
-def _default_device_id() -> str:
-    for machine_id_path in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
-        try:
-            machine_id = machine_id_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if machine_id:
-            return f"aitogy-{machine_id[:24]}"
-    hostname = "".join(
-        character if character.isalnum() or character in "-_" else "-"
-        for character in socket.gethostname()
+def _is_valid_serial(serial: str) -> bool:
+    return (serial.startswith("LP_") and len(serial) > 10) or bool(
+        re.fullmatch(r"(?:PI_[0-9a-f]{12}|[0-9a-f]{16})", serial, re.IGNORECASE)
     )
-    return f"aitogy-{hostname.lower() or 'linux-agent'}"
+
+
+def _read_saved_serial(search_dirs: list[Path]) -> str | None:
+    for directory in search_dirs:
+        serial_file = directory / _DEVICE_ID_FILENAME
+        if not serial_file.exists():
+            continue
+        try:
+            saved = serial_file.read_text(encoding="utf-8").strip()
+            if _is_valid_serial(saved):
+                return saved
+        except OSError:
+            pass
+    return None
+
+
+def _generate_hardware_serial() -> str:
+    if IS_WINDOWS:
+        try:
+            mac_str = f"{uuid.getnode():012X}"
+            logger.info("Generated new serial from MAC: LP_%s", mac_str)
+            return f"LP_{mac_str}"
+        except (ValueError, TypeError, OSError):
+            return f"LP_RND_{uuid.uuid4().hex[:12]}"
+
+    if IS_RASPBERRY_PI:
+        try:
+            with open(_CPUINFO_PATH, "r", encoding="utf-8") as stream:
+                for line in stream:
+                    if line.startswith("Serial"):
+                        val = line.strip().split(":")[-1].strip()
+                        if val:
+                            return val
+        except OSError:
+            pass
+        return f"PI_{uuid.uuid4().hex[:12]}"
+
+    return f"UNK_{uuid.uuid4().hex[:12]}"
+
+
+def _save_serial(target_dir: Path, serial: str) -> None:
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / _DEVICE_ID_FILENAME).write_text(serial, encoding="utf-8")
+        logger.info("Saved new serial to %s/%s", target_dir, _DEVICE_ID_FILENAME)
+    except OSError as error:
+        logger.warning("Cannot save device ID to %s: %s", target_dir, error)
+
+
+def get_machine_serial(base_dir: Path | str | None = None) -> str:
+    """Resolve device serial identically to cors/geodetic/agent_universal.py V2.4.2."""
+    search_dirs: list[Path] = []
+    if base_dir:
+        search_dirs.append(Path(base_dir))
+    env_dir = os.getenv("AITOGY_STATE_DIR")
+    if env_dir:
+        search_dirs.append(Path(env_dir))
+    search_dirs.extend([
+        _state_dir(),
+        Path(os.path.expanduser("~/geodetic")),
+        Path(os.path.expanduser("~/GeodeticAgent")),
+    ])
+
+    saved = _read_saved_serial(search_dirs)
+    if saved:
+        return saved
+
+    final_serial = _generate_hardware_serial()
+    target_dir = search_dirs[0] if search_dirs else _state_dir()
+    _save_serial(target_dir, final_serial)
+    return final_serial
+
+
+def _default_device_id() -> str:
+    return get_machine_serial()
 
 
 def _state_dir() -> Path:
@@ -132,63 +211,55 @@ def _write_secret(path: Path, value: str) -> None:
             pass
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(value, encoding="utf-8")
-    if os.name == "posix":
-        temporary.chmod(0o600)
-    os.replace(temporary, path)
-    if os.name == "posix":
-        path.chmod(0o600)
+    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(value)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _cpuinfo_value(*names: str) -> str:
     wanted = {name.lower() for name in names}
-    for line in _read_text("/proc/cpuinfo", 32768).splitlines():
+    for line in _read_text(_CPUINFO_PATH, 32768).splitlines():
         key, separator, value = line.partition(":")
         if separator and key.strip().lower() in wanted and value.strip():
             return value.strip()
     return ""
 
 
-def _cpu_model() -> str:
-    model_name = ""
-    hardware = ""
-    processor_fallback = ""
-    cpu_implementer = ""
-    cpu_part = ""
-    for line in _read_text("/proc/cpuinfo", 32768).splitlines():
+def _cpuinfo_fields() -> dict[str, str]:
+    values = dict.fromkeys(("model name", "hardware", "processor", "cpu implementer", "cpu part"), "")
+    for line in _read_text(_CPUINFO_PATH, 32768).splitlines():
         key, separator, value = line.partition(":")
         if not separator:
             continue
         key_lower = key.strip().lower()
         candidate = value.strip()
-        if key_lower == "model name" and not model_name:
-            model_name = candidate
-        elif key_lower == "hardware" and not hardware:
-            hardware = candidate
-        elif key_lower == "cpu implementer" and not cpu_implementer:
-            cpu_implementer = candidate.lower()
-        elif key_lower == "cpu part" and not cpu_part:
-            cpu_part = candidate.lower()
-        elif (
-            key_lower == "processor"
-            and not processor_fallback
-            and candidate
-            and not candidate.isdecimal()
-        ):
-            processor_fallback = candidate
+        if key_lower not in values or values[key_lower] or not candidate:
+            continue
+        if key_lower == "processor" and candidate.isdecimal():
+            continue
+        values[key_lower] = candidate.lower() if key_lower.startswith("cpu ") else candidate
+    return values
+
+
+def _cpu_model() -> str:
+    values = _cpuinfo_fields()
+    cpu_implementer, cpu_part = values["cpu implementer"], values["cpu part"]
 
     arm_part_model = (
         _ARM_CPU_MODELS.get((cpu_implementer, cpu_part))
         if cpu_implementer in _ARM_IMPLEMENTERS
         else None
     )
-    rpi_soc_model = _RPI_SOC_CPU_MODELS.get(hardware.lower())
+    rpi_soc_model = _RPI_SOC_CPU_MODELS.get(values["hardware"].lower())
     generic_arm_label = re.compile(r"^armv\d+ processor rev", re.IGNORECASE)
     return next(
         (
             candidate
-            for candidate in (model_name, arm_part_model, rpi_soc_model, processor_fallback)
+            for candidate in (values["model name"], arm_part_model, rpi_soc_model, values["processor"])
             if candidate and not candidate.isdecimal() and not generic_arm_label.match(candidate)
         ),
         "",
@@ -204,19 +275,18 @@ def _os_release() -> dict[str, str]:
     return result
 
 
-def _hardware_inventory(device_id: str) -> dict[str, object]:
-    memory_total = None
+def _memory_total_bytes() -> int | None:
     for line in _read_text("/proc/meminfo", 8192).splitlines():
         key, separator, value = line.partition(":")
         if key.strip() == "MemTotal" and separator:
             try:
-                memory_total = int(value.strip().split()[0]) * 1024
+                return int(value.strip().split()[0]) * 1024
             except (IndexError, ValueError):
-                pass
-            break
-    os_release = _os_release()
-    serial = _cpuinfo_value("Serial")
-    model = ""
+                return None
+    return None
+
+
+def _device_tree_model() -> str:
     for model_path in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
         try:
             model = (
@@ -229,7 +299,15 @@ def _hardware_inventory(device_id: str) -> dict[str, object]:
         except OSError:
             continue
         if model:
-            break
+            return model
+    return ""
+
+
+def _hardware_inventory(device_id: str) -> dict[str, object]:
+    memory_total = _memory_total_bytes()
+    os_release = _os_release()
+    serial = _cpuinfo_value("Serial") or get_machine_serial()
+    model = _device_tree_model()
     try:
         disk_total = shutil.disk_usage("/").total
     except OSError:
@@ -317,6 +395,42 @@ def _uptime_seconds() -> int | None:
         return max(0, int(float(_read_text("/proc/uptime", 256).split()[0])))
     except (IndexError, ValueError):
         return None
+
+
+def _disk_health(path: str = "/") -> dict[str, float | int | None]:
+    try:
+        usage = shutil.disk_usage(path)
+        total_gb = round(usage.total / (1024**3), 1)
+        used_gb = round(usage.used / (1024**3), 1)
+        percent = round((usage.used / usage.total) * 100, 1) if usage.total else 0.0
+        return {
+            "total_gb": total_gb,
+            "used_gb": used_gb,
+            "percent": percent,
+        }
+    except (OSError, ValueError):
+        return {}
+
+
+def _core_volts() -> float | None:
+    try:
+        import subprocess
+        out = subprocess.check_output(["vcgencmd", "measure_volts", "core"], text=True, timeout=1)
+        if "volt=" in out:
+            return round(float(out.strip().replace("volt=", "").replace("V", "")), 2)
+    except Exception:
+        pass
+    return None
+
+
+def _cpu_frequency_mhz() -> float | None:
+    try:
+        freq_str = _read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", 64).strip()
+        if freq_str:
+            return round(float(freq_str) / 1000.0, 0)
+    except Exception:
+        pass
+    return None
 
 
 class AtomicCommitUncertain(OSError):
@@ -430,7 +544,13 @@ class PtyShell:
                 os.dup2(slave_fd, descriptor)
             if slave_fd > 2:
                 os.close(slave_fd)
-            environment = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+            environment = {
+                **os.environ,
+                "TERM": "xterm-256color",
+                "COLORTERM": "truecolor",
+                "LANG": os.environ.get("LANG", "C.UTF-8"),
+                "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            }
             try:
                 os.execvpe("/bin/bash", ["/bin/bash", "-l", "-i"], environment)
             finally:
@@ -587,6 +707,7 @@ class WebRtcPeerManager:
         self.turn_ttl_seconds = turn_ttl_seconds
         self._peers = set()
         self._shells: set[PtyShell] = set()
+        self._shell_tasks: set[asyncio.Task] = set()
 
     async def handle_signal(self, payload: dict) -> None:
         if payload.get("type") != "offer":
@@ -614,7 +735,9 @@ class WebRtcPeerManager:
         @peer.on("datachannel")
         def on_datachannel(channel) -> None:
             if channel.label == "shell":
-                asyncio.create_task(self._attach_shell(peer, channel))
+                task = asyncio.create_task(self._attach_shell(peer, channel))
+                self._shell_tasks.add(task)
+                task.add_done_callback(self._shell_tasks.discard)
 
         @peer.on("connectionstatechange")
         async def on_connectionstatechange() -> None:
@@ -635,24 +758,28 @@ class WebRtcPeerManager:
             }
         )
 
+    @staticmethod
+    def _handle_shell_message(shell, data) -> None:
+        if isinstance(data, str) and data.startswith("{"):
+            try:
+                message = json.loads(data)
+            except json.JSONDecodeError:
+                message = None
+            if message and message.get("type") == "resize":
+                shell.resize(message.get("cols", 120), message.get("rows", 32))
+                return
+            if message and message.get("type") == "input":
+                shell.write(str(message.get("data", "")))
+                return
+        shell.write(data)
+
     async def _attach_shell(self, peer, channel) -> None:
         shell = await PtyShell.start()
         self._shells.add(shell)
 
         @channel.on("message")
         def on_message(data) -> None:
-            if isinstance(data, str) and data.startswith("{"):
-                try:
-                    message = json.loads(data)
-                except json.JSONDecodeError:
-                    message = None
-                if message and message.get("type") == "resize":
-                    shell.resize(message.get("cols", 120), message.get("rows", 32))
-                    return
-                if message and message.get("type") == "input":
-                    shell.write(str(message.get("data", "")))
-                    return
-            shell.write(data)
+            self._handle_shell_message(shell, data)
 
         try:
             while channel.readyState == "open":
@@ -677,9 +804,12 @@ class WebRtcPeerManager:
             await peer.close()
 
     async def close(self) -> None:
-        for peer in list(self._peers):
+        for peer in self._peers.copy():
             await self._close_peer(peer)
-        for shell in list(self._shells):
+        for task in self._shell_tasks:
+            task.cancel()
+        await asyncio.gather(*self._shell_tasks, return_exceptions=True)
+        for shell in self._shells.copy():
             await shell.close()
 
     def _turn_credentials(self) -> tuple[str, str]:
@@ -704,36 +834,7 @@ class Agent:
         self.command_key_path = self.state_dir / "command.key"
         self.credentials_path = self.state_dir / "credentials.json"
         self._state = self._load_state()
-        if self.credentials_path.exists():
-            try:
-                credentials = json.loads(self.credentials_path.read_text(encoding="utf-8"))
-                required = ("device_id", "name", "device_token", "command_signing_key")
-                if not isinstance(credentials, dict) or any(not isinstance(credentials.get(key), str) for key in required):
-                    raise ValueError("invalid credential bundle")
-                if bool(credentials["device_token"]) != bool(credentials["command_signing_key"]):
-                    raise ValueError("incomplete credential bundle")
-                if not credentials["device_id"] or not isinstance(credentials.get("provisioned"), bool):
-                    raise ValueError("invalid credential identity or state")
-                if credentials["provisioned"] != bool(credentials["device_token"]):
-                    raise ValueError("credential state does not match keys")
-                configured_id = os.getenv("AITOGY_DEVICE_ID")
-                if configured_id and configured_id != credentials["device_id"]:
-                    raise ValueError("configured device identity differs from credentials")
-            except (OSError, ValueError, TypeError) as error:
-                raise RuntimeError("Credential bundle cannot be read safely; refusing legacy fallback") from error
-            self.device_id = credentials["device_id"]
-            self.device_name = credentials["name"]
-            self.device_token = credentials["device_token"]
-            self.command_signing_key = credentials["command_signing_key"]
-            self.provisioned = bool(self.device_token and self.command_signing_key)
-        else:
-            self.device_id = os.getenv("AITOGY_DEVICE_ID") or self._state.get("device_id") or _default_device_id()
-            self.device_name = str(self._state.get("name") or "").strip()
-            self.device_token = _read_text(str(self.token_path), 4096) or str(self._state.get("device_token") or "").strip()
-            self.command_signing_key = _read_text(str(self.command_key_path), 4096) or str(self._state.get("command_signing_key") or "").strip()
-            self.provisioned = bool(self.device_token and self.command_signing_key)
-            if self.provisioned:
-                self._save_state()
+        self._restore_credentials()
         self.topic_prefix = os.getenv("AITOGY_MQTT_TOPIC_PREFIX", "aitogy/devices")
         self.mqtt_connected = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -782,11 +883,47 @@ class Agent:
         if _env_bool("AITOGY_MQTT_TLS", False):
             self._mqtt.tls_set(ca_certs=os.getenv("AITOGY_MQTT_CA_FILE") or None)
 
+    def _read_credential_bundle(self) -> dict:
+        try:
+            credentials = json.loads(self.credentials_path.read_text(encoding="utf-8"))
+            required = ("device_id", "name", "device_token", "command_signing_key")
+            if not isinstance(credentials, dict) or any(not isinstance(credentials.get(key), str) for key in required):
+                raise ValueError("invalid credential bundle")
+            if bool(credentials["device_token"]) != bool(credentials["command_signing_key"]):
+                raise ValueError("incomplete credential bundle")
+            if not credentials["device_id"] or not isinstance(credentials.get("provisioned"), bool):
+                raise ValueError("invalid credential identity or state")
+            if credentials["provisioned"] != bool(credentials["device_token"]):
+                raise ValueError("credential state does not match keys")
+            configured_id = os.getenv("AITOGY_DEVICE_ID")
+            if configured_id and configured_id != credentials["device_id"]:
+                raise ValueError("configured device identity differs from credentials")
+            return credentials
+        except (OSError, ValueError, TypeError) as error:
+            raise RuntimeError("Credential bundle cannot be read safely; refusing legacy fallback") from error
+
+    def _restore_credentials(self) -> None:
+        if self.credentials_path.exists():
+            credentials = self._read_credential_bundle()
+            self.device_id = credentials["device_id"]
+            self.device_name = credentials["name"]
+            self.device_token = credentials["device_token"]
+            self.command_signing_key = credentials["command_signing_key"]
+            self.provisioned = bool(self.device_token and self.command_signing_key)
+            return
+        self.device_id = os.getenv("AITOGY_DEVICE_ID") or self._state.get("device_id") or get_machine_serial(self.state_dir)
+        self.device_name = str(self._state.get("name") or "").strip()
+        self.device_token = _read_text(str(self.token_path), 4096) or str(self._state.get("device_token") or "").strip()
+        self.command_signing_key = _read_text(str(self.command_key_path), 4096) or str(self._state.get("command_signing_key") or "").strip()
+        self.provisioned = bool(self.device_token and self.command_signing_key)
+        if self.provisioned:
+            self._save_state()
+
     def _load_state(self) -> dict:
         try:
             loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
             return loaded if isinstance(loaded, dict) else {}
-        except (FileNotFoundError, OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError):
             return {}
 
     def _save_state(self) -> None:
@@ -813,42 +950,19 @@ class Agent:
             return configured
         return _read_text(str(self.state_dir / "pairing.token"), 512)
 
-    def _pair_with_control_plane(self) -> bool:
-        pairing_token = self._pairing_token()
-        if not pairing_token:
-            return False
-        control_url = os.getenv("AITOGY_CONTROL_URL", "https://connect.aitogy.com").rstrip("/")
-        body = json.dumps(
-            {
-                "pairing_token": pairing_token,
-                "device_id": self.device_id,
-                "name": os.getenv("AITOGY_DEVICE_NAME", "").strip() or socket.gethostname(),
-            }
-        ).encode("utf-8")
-        request = Request(
-            f"{control_url}/api/devices/register",
-            data=body,
-            headers={"Content-Type": "application/json", "User-Agent": "aitogy-agent"},
-            method="POST",
-        )
-        try:
-            with urlopen(request, timeout=20) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except HTTPError as error:
-            self._pairing_rejected = error.code in {400, 401, 403, 404, 410}
-            if error.code == 409:
-                try:
-                    detail = json.loads(error.read(2048)).get("detail")
-                except (OSError, ValueError, AttributeError):
-                    detail = None
-                self._pairing_rejected = detail != "another activation is already in progress"
-            error.close()
-            logger.warning("Pairing rejected (HTTP %s); %s", error.code,
-                "create a new pairing token" if self._pairing_rejected else "request will be retried")
-            return False
-        except Exception as error:  # pragma: no cover - network dependent
-            logger.warning("Pairing request failed: %s", error)
-            return False
+    def _handle_pairing_rejection(self, error: HTTPError) -> None:
+        self._pairing_rejected = error.code in {400, 401, 403, 404, 410}
+        if error.code == 409:
+            try:
+                detail = json.loads(error.read(2048)).get("detail")
+            except (OSError, ValueError, AttributeError):
+                detail = None
+            self._pairing_rejected = detail != "another activation is already in progress"
+        error.close()
+        logger.warning("Pairing rejected (HTTP %s); %s", error.code,
+            "create a new pairing token" if self._pairing_rejected else "request will be retried")
+
+    def _accept_pairing_response(self, result) -> bool:
         if not isinstance(result, dict):
             logger.warning("Invalid pairing response")
             return False
@@ -878,6 +992,35 @@ class Agent:
         logger.info("Agent paired as %s", self.device_name)
         return True
 
+    def _pair_with_control_plane(self) -> bool:
+        pairing_token = self._pairing_token()
+        if not pairing_token:
+            return False
+        control_url = os.getenv("AITOGY_CONTROL_URL", DEFAULT_CONTROL_URL).rstrip("/")
+        body = json.dumps(
+            {
+                "pairing_token": pairing_token,
+                "device_id": self.device_id,
+                "name": os.getenv("AITOGY_DEVICE_NAME", "").strip() or socket.gethostname(),
+            }
+        ).encode("utf-8")
+        request = Request(
+            f"{control_url}/api/devices/register",
+            data=body,
+            headers={"Content-Type": "application/json", "User-Agent": "aitogy-agent"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=20) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except HTTPError as error:
+            self._handle_pairing_rejection(error)
+            return False
+        except Exception as error:  # pragma: no cover - network dependent
+            logger.warning("Pairing request failed: %s", error)
+            return False
+        return self._accept_pairing_response(result)
+
     async def _pairing_loop(self) -> None:
         while not self._stop.is_set() and not self.provisioned:
             if self._pairing_token():
@@ -898,7 +1041,10 @@ class Agent:
         # device is provisioned again; provisioning calls this method again.
         if not self._loop or self._ws_task or not self.provisioned or not self.device_token:
             return
-        self._ws = AitogyWebSocketControl(self._ws_url(), self._handle_ws_message,
+        url = self._ws_url()
+        if not url:
+            return
+        self._ws = AitogyWebSocketControl(url, self._handle_ws_message,
             lambda: self._replay_results("websocket"))
         self._ws_task = asyncio.create_task(self._ws.run())
 
@@ -921,9 +1067,20 @@ class Agent:
         if configured:
             base = configured
         else:
-            base = os.getenv("AITOGY_CONTROL_URL", "https://connect.aitogy.com").rstrip("/")
+            base = os.getenv("AITOGY_CONTROL_URL", DEFAULT_CONTROL_URL).rstrip("/")
             base = base.replace("https://", "wss://").replace("http://", "ws://")
             base += "/ws/agent"
+        parsed = urlsplit(base)
+        host = (parsed.hostname or "").lower()
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host == "localhost"
+        if parsed.scheme != "wss" and not (
+            parsed.scheme == "ws" and (loopback or _env_bool("AITOGY_ALLOW_INSECURE_WS"))
+        ):
+            logger.error("Agent WebSocket requires WSS; insecure remote connections are disabled")
+            return ""
         return f"{base}/{quote(self.device_id, safe='')}?token={quote(self.device_token, safe='')}"
 
     async def run(self) -> None:
@@ -931,7 +1088,7 @@ class Agent:
         for signum in (signal.SIGINT, signal.SIGTERM):
             try:
                 self._loop.add_signal_handler(signum, self._stop.set)
-            except (NotImplementedError, RuntimeError):
+            except RuntimeError:
                 pass
         self._mqtt.connect_async(
             os.getenv("AITOGY_MQTT_HOST", "aitogy.asia"),
@@ -950,7 +1107,7 @@ class Agent:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await self._webrtc.close()
-            for session_id in list(self._shells):
+            for session_id in self._shells.copy():
                 await self._close_shell(session_id)
             if self._ws:
                 await self._ws.close()
@@ -995,8 +1152,14 @@ class Agent:
                     pass
 
             sample: dict[str, object] = {
-                "cpu": {"usage_percent": cpu_percent, "count": os.cpu_count()},
+                "cpu": {
+                    "usage_percent": cpu_percent,
+                    "count": os.cpu_count(),
+                    "frequency_mhz": _cpu_frequency_mhz(),
+                    "core_volts": _core_volts(),
+                },
                 "memory": _memory_health(),
+                "disk": _disk_health(),
                 "temperature": {"celsius": _cpu_temperature()},
                 "uptime_seconds": _uptime_seconds(),
                 "timestamp": int(time.time()),
@@ -1061,7 +1224,7 @@ class Agent:
         except OSError:
             logger.exception("Could not clear credentials on disk; agent is stopping")
         await self._webrtc.close()
-        for session_id in list(self._shells):
+        for session_id in self._shells.copy():
             await self._close_shell(session_id)
         self._stop.set()
 
@@ -1194,11 +1357,77 @@ class Agent:
                     await self._transmit_command_result(command_id,
                         {"ok": False, "error": "command storage unavailable"}, transport)
 
+    async def _recover_interrupted_command(self, command_type: str, payload: dict) -> dict:
+        if (command_type in {COMMAND_PROVISION, "provision_device"} and self.provisioned
+                and self.device_token == payload.get("device_token")
+                and self.command_signing_key == payload.get("command_signing_key")):
+            return {"ok": True, "name": self.device_name, "provisioned": True}
+        if command_type == COMMAND_RENAME and self.device_name == payload.get("name"):
+            return {"ok": True, "name": self.device_name}
+        if command_type == COMMAND_REVOKE:
+            await self._revoke_local_credentials()
+            return {"ok": True, "revoked": True}
+        return {"ok": False, "error": "previous execution interrupted; result is unknown"}
+
+    async def _send_seen_command_result(self, command_id: str, command_type: str, payload: dict, transport: str) -> None:
+        result = self._journal.result(command_id)
+        if result is None:
+            result = await self._recover_interrupted_command(command_type, payload)
+        if result.get("ok") and command_type in {COMMAND_RENAME, COMMAND_PROVISION, "provision_device"} and self._journal.result(command_id) is None:
+            self._save_state()  # Confirm an interrupted generation before ACK.
+        await self._send_command_result(command_id, result, transport)
+
+    async def _apply_provision_command(self, payload: dict) -> dict:
+        name = str(payload.get("name") or "").strip()
+        token = str(payload.get("device_token") or payload.get("token") or "").strip()
+        command_signing_key = str(payload.get("command_signing_key") or "").strip()
+        if not name or len(token) < 32 or not command_signing_key:
+            return {"ok": False, "error": "name, device token and command key are required"}
+        self.device_name = name[:160]
+        self.device_token = token
+        self.command_signing_key = command_signing_key
+        self.provisioned = True
+        self._save_state()
+        await self._restart_websocket()
+        return {"ok": True, "name": self.device_name, "provisioned": True}
+
+    def _apply_rename_command(self, payload: dict) -> dict:
+        name = str(payload.get("name") or "").strip()
+        if not self.provisioned or not name:
+            return {"ok": False, "error": "device is not provisioned"}
+        self.device_name = name[:160]
+        self._save_state()
+        return {"ok": True, "name": self.device_name}
+
+    async def _apply_command(self, command_type: str, payload: dict, transport: str) -> dict:
+        previous_state = (self.device_name, self.device_token, self.command_signing_key, self.provisioned)
+        try:
+            if command_type in {COMMAND_PROVISION, "provision_device"}:
+                return await self._apply_provision_command(payload)
+            if command_type == COMMAND_RENAME:
+                return self._apply_rename_command(payload)
+            if command_type in {"agent.info", "system.info"}:
+                return {"ok": True, **self._inventory()}
+            if command_type == "webrtc.signal":
+                await self._handle_signal(payload, transport)
+                return {"ok": True}
+            if command_type == "ping":
+                return {"ok": True, "pong": int(time.time())}
+            return {"ok": False, "error": "unsupported command"}
+        except AtomicCommitUncertain:
+            # Keep the visible generation and the pending intent; never cache a
+            # false failure after the filesystem's publication point.
+            raise
+        except OSError:
+            self.device_name, self.device_token, self.command_signing_key, self.provisioned = previous_state
+            logger.exception("Could not persist agent command state")
+            return {"ok": False, "error": "could not persist agent state; check disk space and permissions"}
+
     async def _execute_command(self, message: dict, transport: str) -> None:
         command_type = str(message.get("command_type") or "")
         payload = message.get("payload") or {}
         verification_key = self.command_signing_key
-        if command_type in {"device.provision", "provision_device"}:
+        if command_type in {COMMAND_PROVISION, "provision_device"}:
             # The current device key is not available during first provisioning;
             # the one-time token is the bootstrap signing key for this command.
             verification_key = str(payload.get("device_token") or payload.get("token") or "").strip()
@@ -1209,92 +1438,43 @@ class Agent:
         if not command_id:
             return
         if self._journal.seen(command_id):
-            result = self._journal.result(command_id)
-            if result is None:
-                if (command_type in {"device.provision", "provision_device"} and self.provisioned
-                        and self.device_token == payload.get("device_token")
-                        and self.command_signing_key == payload.get("command_signing_key")):
-                    result = {"ok": True, "name": self.device_name, "provisioned": True}
-                elif command_type == "device.rename" and self.device_name == payload.get("name"):
-                    result = {"ok": True, "name": self.device_name}
-                elif command_type == "device.revoke":
-                    await self._revoke_local_credentials()
-                    result = {"ok": True, "revoked": True}
-                else:
-                    result = {"ok": False, "error": "previous execution interrupted; result is unknown"}
-            if result.get("ok") and command_type in {"device.rename", "device.provision", "provision_device"} and self._journal.result(command_id) is None:
-                self._save_state()  # Confirm an interrupted generation before ACK.
-            await self._send_command_result(command_id, result, transport)
+            await self._send_seen_command_result(command_id, command_type, payload, transport)
             return
         if message.get("expires_at") and int(time.time()) >= int(message["expires_at"]):
             self._journal.add(command_id, message)
-            await self._send_command_result(
-                command_id, {"ok": False, "error": "command expired"}, transport
-            )
+            await self._send_command_result(command_id, {"ok": False, "error": "command expired"}, transport)
             return
         self._journal.add(command_id, message)
-        if command_type == "device.revoke":
+        if command_type == COMMAND_REVOKE:
             await self._revoke_local_credentials()
             await self._send_command_result(command_id, {"ok": True, "revoked": True}, transport)
             return
-        previous_state = (self.device_name, self.device_token, self.command_signing_key, self.provisioned)
-        try:
-            if command_type in {"device.provision", "provision_device"}:
-                name = str(payload.get("name") or "").strip()
-                token = str(payload.get("device_token") or payload.get("token") or "").strip()
-                command_signing_key = str(payload.get("command_signing_key") or "").strip()
-                if not name or len(token) < 32 or not command_signing_key:
-                    result = {"ok": False, "error": "name, device token and command key are required"}
-                else:
-                    self.device_name = name[:160]
-                    self.device_token = token
-                    self.command_signing_key = command_signing_key
-                    self.provisioned = True
-                    self._save_state()
-                    await self._restart_websocket()
-                    result = {"ok": True, "name": self.device_name, "provisioned": True}
-            elif command_type == "device.rename":
-                name = str(payload.get("name") or "").strip()
-                if not self.provisioned or not name:
-                    result = {"ok": False, "error": "device is not provisioned"}
-                else:
-                    self.device_name = name[:160]
-                    self._save_state()
-                    result = {"ok": True, "name": self.device_name}
-            elif command_type in {"agent.info", "system.info"}:
-                result = {"ok": True, **self._inventory()}
-            elif command_type == "webrtc.signal":
-                await self._handle_signal(payload, transport)
-                result = {"ok": True}
-            elif command_type == "ping":
-                result = {"ok": True, "pong": int(time.time())}
-            else:
-                result = {"ok": False, "error": "unsupported command"}
-        except AtomicCommitUncertain:
-            # Keep the visible generation and the pending intent; never cache a
-            # false failure after the filesystem's publication point.
-            raise
-        except OSError:
-            self.device_name, self.device_token, self.command_signing_key, self.provisioned = previous_state
-            logger.exception("Could not persist agent command state")
-            result = {"ok": False, "error": "could not persist agent state; check disk space and permissions"}
+        result = await self._apply_command(command_type, payload, transport)
         await self._send_command_result(command_id, result, transport)
+
+    def _transport_connected(self, transport: str) -> bool:
+        if transport == "mqtt":
+            return self.mqtt_connected
+        if transport == "websocket":
+            return bool(self._ws and self._ws.connected)
+        return True
+
+    async def _replay_pending_command(self, command_id: str, intent: dict, transport: str) -> None:
+        if intent.get("command_type") == COMMAND_REVOKE and not self.provisioned:
+            await self._send_command_result(command_id, {"ok": True, "revoked": True}, transport)
+        else:
+            await self._handle_command(intent, transport)
 
     async def _replay_results(self, transport: str) -> None:
         # Resend durable ACKs on reconnect, including after process restart.
-        for command_id, result in list(self._journal.entries.items()):
-            if transport == "mqtt" and not self.mqtt_connected:
-                break
-            if transport == "websocket" and (not self._ws or not self._ws.connected):
+        for command_id, result in self._journal.entries.copy().items():
+            if not self._transport_connected(transport):
                 break
             if result is None:
                 intent = self._journal.intents.get(command_id)
                 if intent is None:
                     continue  # An old ID-only journal has no execution details.
-                if intent.get("command_type") == "device.revoke" and not self.provisioned:
-                    await self._send_command_result(command_id, {"ok": True, "revoked": True}, transport)
-                else:
-                    await self._handle_command(intent, transport)
+                await self._replay_pending_command(command_id, intent, transport)
             else:
                 await self._transmit_command_result(command_id, result, transport)
             await asyncio.sleep(0.02)
