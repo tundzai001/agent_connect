@@ -56,7 +56,7 @@ DEFAULT_CONTROL_URL = "https://connect.aitogy.com"
 
 for _name, _value in {
     "AITOGY_CONTROL_URL": DEFAULT_CONTROL_URL,
-    "AITOGY_MQTT_HOST": "aitogy.asia",
+    "AITOGY_MQTT_HOST": "45.117.179.125",
     "AITOGY_MQTT_PORT": "1883",
     "AITOGY_MQTT_TLS": "false",
     "AITOGY_MQTT_USERNAME": "mqttUser",
@@ -69,7 +69,7 @@ for _name, _value in {
 logging.basicConfig(level=os.getenv("AITOGY_LOG_LEVEL", "INFO"))
 logger = logging.getLogger("agent")
 
-AGENT_VERSION = "V3.0.2"
+AGENT_VERSION = "V2.4.2"
 _CPUINFO_PATH = "/proc/cpuinfo"
 _DEVICE_ID_FILENAME = "device_id.txt"
 IS_WINDOWS = platform.system() == "Windows"
@@ -1091,7 +1091,7 @@ class Agent:
             except RuntimeError:
                 pass
         self._mqtt.connect_async(
-            os.getenv("AITOGY_MQTT_HOST", "aitogy.asia"),
+            os.getenv("AITOGY_MQTT_HOST", "45.117.179.125"),
             int(os.getenv("AITOGY_MQTT_PORT", "1883")),
             60,
         )
